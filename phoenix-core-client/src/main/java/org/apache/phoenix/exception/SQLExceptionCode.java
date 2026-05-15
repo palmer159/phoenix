@@ -237,6 +237,10 @@ public enum SQLExceptionCode {
   INVALID_JSON_DATA(540, "42916", "Invalid json data."),
   JSON_FRAGMENT_NOT_ALLOWED_IN_INDEX_EXPRESSION(541, "42917",
     "Functions returning JSON fragments are not allowed in Index Expression."),
+  BSON_INDEX_DISABLED(545, "42921",
+    "BSON path indexes are disabled. Set phoenix.index.bson.enabled=true to allow."),
+  BSON_PATH_INDEX_NOT_SUPPORTED(546, "42922",
+    "Multi-valued BSON path indexes (USING PATH) are reserved for a future release."),
   AGGREGATE_EXPRESSION_NOT_ALLOWED_IN_CONDITIONAL_TTL(542, "42918",
     "Aggregate expression not allowed in a conditional TTL expression."),
   CANNOT_SET_CONDITIONAL_TTL_ON_TABLE_WITH_MULTIPLE_COLUMN_FAMILIES(543, "42919",
@@ -627,6 +631,16 @@ public enum SQLExceptionCode {
     "Cannot truncate tables of type" + PTableType.SYSTEM),
   TRUNCATE_MUST_PRESERVE_SPLITS_FOR_SALTED_TABLE(1161, "XCL61",
     "Truncate must preserve splits for salted tables."),
+  DYNAMIC_INDEX_REQUIRES_TYPE(1330, "44A30",
+    "Dynamic-column index requires an explicit type: CREATE INDEX ... (col TYPE DYNAMIC)."),
+  DYNAMIC_INDEX_NAME_CONFLICTS_WITH_REGULAR_COLUMN(1331, "44A31",
+    "Cannot use DYNAMIC for a column name that already exists as a regular column."),
+  DYNAMIC_INDEX_NOT_ALLOWED_ON_ENCODED_TABLE(1332, "44A32",
+    "Dynamic-column indexes are not supported on tables with encoded column qualifiers."),
+  PHOENIX_DYNAMIC_TYPE_CONFLICT(1333, "44A33",
+    "UPSERT specifies a different type for a registered dynamic-column index than its declared type."),
+  CANNOT_INDEX_BUILD_PENDING_MUTATIONS(1334, "44A34",
+    "Cannot CREATE INDEX with DYNAMIC columns while pending mutations exist."),
 
   /**
    * Implementation defined class. Phoenix internal error. (errorcode 20, sqlstate INT).

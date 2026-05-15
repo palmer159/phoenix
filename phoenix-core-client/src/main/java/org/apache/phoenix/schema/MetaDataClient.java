@@ -195,6 +195,7 @@ import org.apache.hadoop.hbase.security.access.Permission;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.hadoop.hbase.util.Pair;
 import org.apache.hadoop.util.StringUtils;
+import org.apache.phoenix.compile.BsonPathCanonicalizer;
 import org.apache.phoenix.compile.ColumnResolver;
 import org.apache.phoenix.compile.FromCompiler;
 import org.apache.phoenix.compile.IndexExpressionCompiler;
@@ -224,6 +225,7 @@ import org.apache.phoenix.index.IndexMaintainer;
 import org.apache.phoenix.jdbc.PhoenixConnection;
 import org.apache.phoenix.jdbc.PhoenixDatabaseMetaData;
 import org.apache.phoenix.jdbc.PhoenixStatement;
+import org.apache.phoenix.monitoring.DynamicColumnIndexMetrics;
 import org.apache.phoenix.monitoring.TableMetricsManager;
 import org.apache.phoenix.parse.AddColumnStatement;
 import org.apache.phoenix.parse.AlterIndexStatement;
@@ -293,6 +295,7 @@ import org.apache.phoenix.transaction.PhoenixTransactionContext;
 import org.apache.phoenix.transaction.PhoenixTransactionProvider;
 import org.apache.phoenix.transaction.TransactionFactory;
 import org.apache.phoenix.transaction.TransactionFactory.Provider;
+import org.apache.phoenix.util.BsonIndexUtil;
 import org.apache.phoenix.util.ByteUtil;
 import org.apache.phoenix.util.CDCUtil;
 import org.apache.phoenix.util.ClientUtil;
@@ -1635,6 +1638,15 @@ public class MetaDataClient {
         asyncCreatedDate = new Date(tableRef.getCurrentTime());
       }
       dataTable = tableRef.getTable();
+      // Promote any DYNAMIC index columns BEFORE creating the index. Promotion
+      // is a separate addColumn RPC; a subsequent createIndex failure triggers
+      // compensating drops below to restore catalog state. Atomicity is best-
+      // effort: a crash between the two RPCs leaves the virtual column orphaned
+      // until the user re-runs CREATE INDEX (which is idempotent for the
+      // virtual-column-already-promoted case).
+      List<String> promotedNames = Lists.newArrayList();
+      dataTable = promoteDynamicColumnsForIndex(dataTable, ik, promotedNames);
+      tableRef.setTable(dataTable);
       boolean isTenantConnection = connection.getTenantId() != null;
       if (isTenantConnection) {
         if (dataTable.getType() != PTableType.VIEW) {
@@ -1725,6 +1737,17 @@ public class MetaDataClient {
         ParseNode parseNode = pair.getFirst();
         // normalize the parse node
         parseNode = StatementNormalizer.normalize(parseNode, resolver);
+        if (BsonIndexUtil.containsBsonExpression(parseNode)) {
+          if (
+            !connection.getQueryServices().getProps().getBoolean(
+              QueryServices.BSON_INDEX_ENABLED_ATTRIB,
+              QueryServicesOptions.DEFAULT_BSON_INDEX_ENABLED)
+          ) {
+            throw new SQLExceptionInfo.Builder(SQLExceptionCode.BSON_INDEX_DISABLED).build()
+              .buildException();
+          }
+          parseNode = BsonPathCanonicalizer.rewrite(parseNode);
+        }
         // compile the parseNode to get an expression
         expressionIndexCompiler.reset();
         Expression expression = parseNode.accept(expressionIndexCompiler);
@@ -1906,9 +1929,27 @@ public class MetaDataClient {
       CreateTableStatement tableStatement = FACTORY.createTable(indexTableName,
         statement.getProps(), columnDefs, pk, statement.getSplitNodes(), PTableType.INDEX,
         statement.ifNotExists(), null, statement.getWhere(), statement.getBindCount(), null);
-      table = createTableInternal(tableStatement, splits, dataTable, null, null,
-        getViewIndexDataType(), null, null, null, allocateIndexId, statement.getIndexType(),
-        statement.getIndexConsistency(), asyncCreatedDate, null, tableProps, commonFamilyProps);
+      try {
+        table = createTableInternal(tableStatement, splits, dataTable, null, null,
+          getViewIndexDataType(), null, null, null, allocateIndexId, statement.getIndexType(),
+          statement.getIndexConsistency(), asyncCreatedDate, null, tableProps, commonFamilyProps);
+      } catch (SQLException createEx) {
+        // Compensating drop for any DYNAMIC columns we freshly promoted in this call.
+        // Each drop is isolated so a cleanup failure doesn't mask the original error.
+        String baseTableFullName = SchemaUtil.getTableName(
+          dataTable.getSchemaName().getString(), dataTable.getTableName().getString());
+        for (String promoted : promotedNames) {
+          try {
+            connection.createStatement().execute(
+              "ALTER TABLE " + baseTableFullName + " DROP COLUMN \"" + promoted + "\"");
+          } catch (SQLException cleanupEx) {
+            LOGGER.warn("Failed to un-promote DYNAMIC column '" + promoted + "' on "
+              + baseTableFullName + " after CREATE INDEX failure; original error will be rethrown",
+              cleanupEx);
+          }
+        }
+        throw createEx;
+      }
     } finally {
       deleteMutexCells(physicalSchemaName, physicalTableName, acquiredColumnMutexSet);
     }
@@ -1952,6 +1993,221 @@ public class MetaDataClient {
         dataTable.getTimeStamp());
     }
     return state;
+  }
+
+  /**
+   * For each DYNAMIC entry in the index-key constraint, promote the column to a virtual
+   * PColumn in SYSTEM.CATALOG. Returns an updated PTable with the virtual columns appended
+   * so the index-build phase resolves them. Catalog mutations are sent to the metadata
+   * endpoint as an addColumn RPC before the index-create RPC, so that the virtual columns
+   * are visible when the index is built.
+   *
+   * If the column already exists and is virtual with the same type, skip silently.
+   * If the column already exists and is virtual with a different type, throw
+   * PHOENIX_DYNAMIC_TYPE_CONFLICT. If the column already exists and is non-virtual, throw
+   * DYNAMIC_INDEX_NAME_CONFLICTS_WITH_REGULAR_COLUMN.
+   */
+  private PTable promoteDynamicColumnsForIndex(PTable dataTable, IndexKeyConstraint ik,
+    List<String> promotedNames) throws SQLException {
+    if (
+      !connection.getQueryServices().getProps().getBoolean(
+        QueryServices.PHOENIX_INDEX_DYNAMIC_ENABLED,
+        QueryServicesOptions.DEFAULT_PHOENIX_INDEX_DYNAMIC_ENABLED)
+    ) {
+      for (IndexKeyConstraint.Entry e : ik.getEntries()) {
+        if (e.isDynamic()) {
+          throw new SQLFeatureNotSupportedException(
+            "Dynamic-column indexes are disabled (phoenix.index.dynamic.enabled=false)");
+        }
+      }
+      return dataTable;
+    }
+
+    boolean hasDynamic = false;
+    for (IndexKeyConstraint.Entry e : ik.getEntries()) {
+      if (e.isDynamic()) {
+        hasDynamic = true;
+        break;
+      }
+    }
+    if (!hasDynamic) {
+      return dataTable;
+    }
+    if (
+      dataTable.getEncodingScheme() != null
+        && dataTable.getEncodingScheme() != PTable.QualifierEncodingScheme.NON_ENCODED_QUALIFIERS
+    ) {
+      throw new SQLExceptionInfo.Builder(
+        SQLExceptionCode.DYNAMIC_INDEX_NOT_ALLOWED_ON_ENCODED_TABLE)
+          .setTableName(dataTable.getName().getString()).build().buildException();
+    }
+    // Refuse to drain pending mutations (rollback below) while user data is queued.
+    if (connection.getMutationState().getNumRows() > 0) {
+      throw new SQLExceptionInfo.Builder(
+        SQLExceptionCode.CANNOT_INDEX_BUILD_PENDING_MUTATIONS)
+          .setMessage(
+            "Cannot CREATE INDEX with DYNAMIC columns while pending mutations exist; "
+              + "commit or rollback first.")
+          .build().buildException();
+    }
+
+    List<PColumn> newCols = new ArrayList<>(dataTable.getColumns());
+    int position = newCols.size();
+    List<PColumn> addedCols = new ArrayList<>();
+
+    PName defaultFam = dataTable.getDefaultFamilyName() != null ? dataTable.getDefaultFamilyName()
+      : PNameFactory.newName(QueryConstants.DEFAULT_COLUMN_FAMILY);
+
+    for (IndexKeyConstraint.Entry e : ik.getEntries()) {
+      if (!e.isDynamic()) {
+        continue;
+      }
+
+      ColumnDef cd = e.getColumnDef();
+      if (cd == null || cd.getDataType() == null) {
+        throw new SQLExceptionInfo.Builder(SQLExceptionCode.DYNAMIC_INDEX_REQUIRES_TYPE).build()
+          .buildException();
+      }
+      String name = cd.getColumnDefName().getColumnName();
+
+      PColumn existing = null;
+      for (PColumn c : dataTable.getColumns()) {
+        if (c.getName().getString().equals(name)) {
+          existing = c;
+          break;
+        }
+      }
+      if (existing != null) {
+        if (!existing.isVirtual()) {
+          throw new SQLExceptionInfo.Builder(
+            SQLExceptionCode.DYNAMIC_INDEX_NAME_CONFLICTS_WITH_REGULAR_COLUMN).setColumnName(name)
+              .build().buildException();
+        }
+        if (!existing.getDataType().equals(cd.getDataType())) {
+          DynamicColumnIndexMetrics.incrementTypeConflictRejects();
+          throw new SQLExceptionInfo.Builder(SQLExceptionCode.PHOENIX_DYNAMIC_TYPE_CONFLICT)
+            .setColumnName(name).build().buildException();
+        }
+        // virtual + same type — silent-skip is only safe if the column still
+        // exists on the parent. Re-validate against the latest catalog state
+        // to close the drop/create race: a concurrent DROP INDEX may have
+        // un-promoted this virtual column between resolver-fetch and here.
+        // If concurrently dropped, surface a transient/concurrency error so
+        // the caller can retry with fresh state — silently building an
+        // index over a phantom column would corrupt the index.
+        PTable freshParent = connection.getTable(dataTable.getName().getString());
+        PColumn currentCol;
+        try {
+          currentCol = freshParent.getColumnForColumnName(name);
+        } catch (ColumnNotFoundException cnfe) {
+          currentCol = null;
+        }
+        if (
+          currentCol != null && currentCol.isVirtual()
+            && currentCol.getDataType().equals(cd.getDataType())
+        ) {
+          continue;
+        }
+        throw new SQLExceptionInfo.Builder(
+          SQLExceptionCode.CONCURRENT_TABLE_MUTATION).setColumnName(name)
+            .setMessage("Virtual column " + name + " was concurrently modified on "
+              + dataTable.getName().getString()
+              + " (likely DROP INDEX between resolver fetch and CREATE INDEX). "
+              + "Retry the CREATE INDEX statement.")
+            .build().buildException();
+      }
+
+      PColumnImpl virtualCol = new PColumnImpl(PNameFactory.newName(name), defaultFam,
+        cd.getDataType(), cd.getMaxLength(), cd.getScale(), true /* nullable */, position++,
+        e.getSortOrder(), null, null, false, null, false, false, Bytes.toBytes(name),
+        EnvironmentEdgeManager.currentTimeMillis(), false, /* isVirtual = */ true);
+      newCols.add(virtualCol);
+      addedCols.add(virtualCol);
+      if (promotedNames != null) {
+        promotedNames.add(name);
+      }
+    }
+
+    if (addedCols.isEmpty()) {
+      return dataTable;
+    }
+
+    // Ensure SYSTEM.CATALOG has the IS_VIRTUAL column (idempotent — backfill from Phase 0).
+    UpgradeUtil.addIsVirtualColumnIfMissing(connection);
+
+    // Drain any prior pending mutations so we don't accidentally include them.
+    connection.rollback();
+
+    String schemaName = dataTable.getSchemaName().getString();
+    String tableName = dataTable.getTableName().getString();
+    boolean isSalted = dataTable.getBucketNum() != null;
+    // Single timestamp value reused for both addColumnMutation drain and the IS_VIRTUAL Put
+    // so all cells on a given column row share the same HBase cell timestamp.
+    long mutationTimestamp = connection.getSCN() == null
+      ? EnvironmentEdgeManager.currentTimeMillis()
+      : connection.getSCN();
+    long timestamp = mutationTimestamp;
+    List<Mutation> tableMetaData = Lists.newArrayList();
+    List<Mutation> columnMetaData = Lists.newArrayList();
+
+    // Step 1: Queue the table-header sequence-number bump and drain it into tableMetaData
+    // (which is then reversed to put the header row first, matching the MetaDataEndpoint
+    // addColumn RPC's expectation).
+    incrementTableSeqNum(dataTable, dataTable.getType(), addedCols.size(),
+      null /* isTransactional */, null /* updateCacheFrequency */, null /* physicalTableName */,
+      null /* schemaVersion */, null /* columnEncodedBytes */);
+    tableMetaData
+      .addAll(connection.getMutationState().toMutations(timestamp).next().getSecond());
+    connection.rollback();
+    Collections.reverse(tableMetaData);
+
+    // Step 2: Queue catalog UPSERTs for each new virtual column and drain into columnMetaData.
+    for (PColumn col : addedCols) {
+      addColumnMutation(connection, schemaName, tableName, col, null /* parentTableName */,
+        null /* pkName */, null /* keySeq */, isSalted);
+    }
+    // Drain the column mutations.
+    columnMetaData
+      .addAll(connection.getMutationState().toMutations(timestamp).next().getSecond());
+    connection.rollback();
+
+    // Step 2b: addColumnMutation does not write IS_VIRTUAL. Add an IS_VIRTUAL=TRUE Put on the
+    // same column-row rowkey so the cell ends up on the same SYSTEM.CATALOG row.
+    String tenantIdStr =
+      connection.getTenantId() == null ? null : connection.getTenantId().getString();
+    byte[] isVirtualQualifier = Bytes.toBytes("IS_VIRTUAL");
+    byte[] tableFamilyBytes = org.apache.phoenix.jdbc.PhoenixDatabaseMetaData.TABLE_FAMILY_BYTES;
+    for (PColumn col : addedCols) {
+      String famName = col.getFamilyName() == null ? null : col.getFamilyName().getString();
+      byte[] rowKey = SchemaUtil.getColumnKey(tenantIdStr, schemaName == null ? "" : schemaName,
+        tableName, col.getName().getString(), famName);
+      org.apache.hadoop.hbase.client.Put isVirtualPut =
+        new org.apache.hadoop.hbase.client.Put(rowKey);
+      isVirtualPut.addColumn(tableFamilyBytes, isVirtualQualifier, mutationTimestamp,
+        org.apache.phoenix.schema.types.PBoolean.INSTANCE.toBytes(Boolean.TRUE));
+      columnMetaData.add(isVirtualPut);
+    }
+    tableMetaData.addAll(columnMetaData);
+
+    Set<String> colFamilies = new LinkedHashSet<>();
+    colFamilies.add(defaultFam.getString());
+    PTable updatedTable = PTableImpl.builderWithColumns(dataTable, newCols).build();
+    MetaDataMutationResult result = connection.getQueryServices().addColumn(tableMetaData,
+      updatedTable, getParentTable(updatedTable), null /* transformingNewTable */,
+      java.util.Collections.<String, List<Pair<String, Object>>> emptyMap(), colFamilies, addedCols);
+    // processMutationResult throws on real errors and returns the code on success paths
+    // (NO_OP, COLUMN_ALREADY_EXISTS, COLUMN_NOT_FOUND, TABLE_ALREADY_EXISTS).
+    processMutationResult(schemaName, tableName, result);
+    // Increment promotion counter only after the addColumn RPC succeeded — mirrors the
+    // post-success pattern in unpromoteOrphanedVirtualColumns.
+    for (int i = 0; i < addedCols.size(); i++) {
+      DynamicColumnIndexMetrics.incrementPromotions();
+    }
+    if (result.getTable() != null) {
+      addTableToCache(result, false);
+      updatedTable = result.getTable();
+    }
+    return updatedTable;
   }
 
   public MutationState createCDC(CreateCDCStatement statement) throws SQLException {
@@ -4233,12 +4489,100 @@ public class MetaDataClient {
     return dropFunction(statement.getFunctionName(), statement.ifExists());
   }
 
+  /**
+   * After an index drop, remove from SYSTEM.CATALOG any virtual PColumn
+   * that was indexed by the dropped index and is no longer referenced
+   * by any remaining index on the base table.
+   *
+   * Best-effort: if an individual orphan drop fails (e.g., concurrent
+   * schema mutation), the failure is logged and remaining orphans are
+   * still attempted. The DROP INDEX itself is not failed. Users can
+   * manually clean up via ALTER TABLE … DROP COLUMN if needed.
+   */
+  private void unpromoteOrphanedVirtualColumns(PTable parentTable, PTable droppedIndex)
+    throws SQLException {
+
+    // 1. Collect names of base-table columns referenced as keys of the dropped index.
+    Set<String> droppedIndexKeyNames = new HashSet<>();
+    for (PColumn idxCol : droppedIndex.getPKColumns()) {
+      String dataColName = IndexUtil.getDataColumnName(idxCol.getName().getString());
+      droppedIndexKeyNames.add(dataColName);
+    }
+
+    // 2. Of those, keep only the ones that are virtual on the base table.
+    Set<String> candidateForDrop = new HashSet<>();
+    for (String name : droppedIndexKeyNames) {
+      try {
+        PColumn col = parentTable.getColumnForColumnName(name);
+        if (col.isVirtual()) {
+          candidateForDrop.add(name);
+        }
+      } catch (ColumnNotFoundException e) {
+        // Already gone — skip.
+      }
+    }
+    if (candidateForDrop.isEmpty()) {
+      return;
+    }
+
+    // 3. Re-resolve the (now updated) PTable and discard any name still referenced
+    // by another remaining index.
+    PTable freshParent = connection.getTable(parentTable.getName().getString());
+    for (PTable remaining : freshParent.getIndexes()) {
+      for (PColumn ic : remaining.getPKColumns()) {
+        String dn = IndexUtil.getDataColumnName(ic.getName().getString());
+        candidateForDrop.remove(dn);
+      }
+    }
+
+    if (candidateForDrop.isEmpty()) {
+      return;
+    }
+
+    // 4. Drop the orphaned virtual columns via the existing ALTER TABLE DROP COLUMN path.
+    for (String orphan : candidateForDrop) {
+      // quote both identifiers — preserves case-sensitivity if the table or column was quoted at creation time.
+      String drop = "ALTER TABLE \"" + freshParent.getName().getString()
+        + "\" DROP COLUMN \"" + orphan + "\"";
+      try {
+        connection.createStatement().execute(drop);
+        DynamicColumnIndexMetrics.incrementUnpromotions();
+      } catch (SQLException e) {
+        LOGGER.warn("Best-effort un-promotion of orphan virtual column {} on table {} failed; "
+          + "DROP INDEX itself succeeded. Manual ALTER TABLE … DROP COLUMN may be required.",
+          orphan, freshParent.getName().getString(), e);
+      }
+    }
+  }
+
   public MutationState dropIndex(DropIndexStatement statement) throws SQLException {
     String schemaName = statement.getTableName().getSchemaName();
     String tableName = statement.getIndexName().getName();
     String parentTableName = statement.getTableName().getTableName();
-    return dropTable(schemaName, tableName, parentTableName, PTableType.INDEX, statement.ifExists(),
-      false, false);
+
+    // Snapshot the parent and dropped index PTables before mutation so we can
+    // un-promote any virtual columns that become orphaned by the drop.
+    PTable parent = null;
+    PTable indexBeforeDrop = null;
+    try {
+      parent = connection.getTable(SchemaUtil.getTableName(schemaName, parentTableName));
+      for (PTable idx : parent.getIndexes()) {
+        if (idx.getTableName().getString().equalsIgnoreCase(tableName)) {
+          indexBeforeDrop = idx;
+          break;
+        }
+      }
+    } catch (TableNotFoundException e) {
+      // Let dropTable raise the canonical exception (or honor IF EXISTS).
+    }
+
+    MutationState result = dropTable(schemaName, tableName, parentTableName, PTableType.INDEX,
+      statement.ifExists(), false, false);
+
+    if (parent != null && indexBeforeDrop != null) {
+      unpromoteOrphanedVirtualColumns(parent, indexBeforeDrop);
+    }
+    return result;
   }
 
   public MutationState dropCDC(DropCDCStatement statement) throws SQLException {

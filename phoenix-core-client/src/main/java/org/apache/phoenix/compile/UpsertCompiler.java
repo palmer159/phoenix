@@ -67,6 +67,7 @@ import org.apache.phoenix.jdbc.PhoenixConnection;
 import org.apache.phoenix.jdbc.PhoenixResultSet;
 import org.apache.phoenix.jdbc.PhoenixStatement;
 import org.apache.phoenix.jdbc.PhoenixStatement.Operation;
+import org.apache.phoenix.monitoring.DynamicColumnIndexMetrics;
 import org.apache.phoenix.optimize.QueryOptimizer;
 import org.apache.phoenix.parse.AliasedNode;
 import org.apache.phoenix.parse.BindParseNode;
@@ -84,7 +85,10 @@ import org.apache.phoenix.query.ConnectionQueryServices;
 import org.apache.phoenix.query.QueryConstants;
 import org.apache.phoenix.query.QueryServices;
 import org.apache.phoenix.query.QueryServicesOptions;
+import org.apache.phoenix.schema.AmbiguousColumnException;
+import org.apache.phoenix.schema.ColumnNotFoundException;
 import org.apache.phoenix.schema.ColumnRef;
+import org.apache.phoenix.parse.ColumnDef;
 import org.apache.phoenix.schema.ConstraintViolationException;
 import org.apache.phoenix.schema.DelegateColumn;
 import org.apache.phoenix.schema.IllegalDataException;
@@ -102,6 +106,7 @@ import org.apache.phoenix.schema.PTableKey;
 import org.apache.phoenix.schema.PTableType;
 import org.apache.phoenix.schema.ReadOnlyTableException;
 import org.apache.phoenix.schema.SortOrder;
+import org.apache.phoenix.schema.TableNotFoundException;
 import org.apache.phoenix.schema.TableRef;
 import org.apache.phoenix.schema.TypeMismatchException;
 import org.apache.phoenix.schema.UpsertColumnsValuesMismatchException;
@@ -401,6 +406,77 @@ public class UpsertCompiler {
         QueryServicesOptions.DEFAULT_ENABLE_SERVER_SIDE_UPSERT_MUTATIONS);
     UpsertingParallelIteratorFactory parallelIteratorFactoryToBe = null;
     boolean useServerTimestampToBe = false;
+
+    // Guard: reject inline ColumnDef whose type conflicts with a registered
+    // virtual (dynamic-index-promoted) column. Type stability across UPSERTs
+    // is the contract of dynamic-column indexes. Run before resolver assembly
+    // so we surface the typed error instead of the resolver's COLUMN_EXIST_IN_DEF.
+    List<ColumnDef> upsertColumnDefs = tableNode.getDynamicColumns();
+    if (upsertColumnDefs != null && !upsertColumnDefs.isEmpty()) {
+      // Refresh the cached PTable from the metadata service before reading
+      // virtual columns. A connection whose cache predates a CREATE INDEX from
+      // another connection would otherwise miss the registered virtual column,
+      // letting the type-conflict check no-op and risking server-side index
+      // corruption from a divergent inline ColumnDef.
+      PTable cachedTable = null;
+      try {
+        new MetaDataClient(connection).updateCache(schemaName, tableName);
+        cachedTable = connection.getTable(SchemaUtil.getTableName(schemaName, tableName));
+      } catch (TableNotFoundException e) {
+        // No table — first-touch UPSERT will be resolved by FromCompiler.
+      }
+      if (cachedTable != null) {
+        List<ColumnDef> filteredDynamicColumns = new ArrayList<>(upsertColumnDefs.size());
+        boolean droppedAny = false;
+        for (ColumnDef cd : upsertColumnDefs) {
+          String name = cd.getColumnDefName().getColumnName();
+          PColumn registered;
+          try {
+            // O(1) lookup; surfaces AmbiguousColumnException rather than silently
+            // picking one if a regular and virtual column share a name. Phase 1
+            // should have rejected such collisions at CREATE INDEX time.
+            registered = cachedTable.getColumnForColumnName(name);
+          } catch (ColumnNotFoundException e) {
+            // Not registered — pure dynamic column, allowed.
+            filteredDynamicColumns.add(cd);
+            continue;
+          } catch (AmbiguousColumnException e) {
+            throw e;
+          }
+          if (!registered.isVirtual()) {
+            // Regular column — leave existing semantics alone (resolver will
+            // reject duplicate inline defs via COLUMN_EXIST_IN_DEF).
+            filteredDynamicColumns.add(cd);
+            continue;
+          }
+          if (!registered.getDataType().equals(cd.getDataType())) {
+            DynamicColumnIndexMetrics.incrementTypeConflictRejects();
+            throw new SQLExceptionInfo.Builder(SQLExceptionCode.PHOENIX_DYNAMIC_TYPE_CONFLICT)
+              .setColumnName(name)
+              .setMessage("Registered type " + registered.getDataType().getSqlTypeName()
+                + " does not match supplied " + cd.getDataType().getSqlTypeName())
+              .build().buildException();
+          }
+          // Matching type — drop the inline def. The column is already in the
+          // schema; leaving it would trigger COLUMN_EXIST_IN_DEF in the
+          // resolver's addDynamicColumns path.
+          droppedAny = true;
+        }
+        if (droppedAny) {
+          // Forward the table sampling rate via the 4-arg factory; the 3-arg
+          // overload defaults to no sampling and would silently drop a
+          // user-supplied TABLESAMPLE clause.
+          NamedTableNode replacement = NamedTableNode.create(
+            tableNode.getAlias(), tableNode.getName(), filteredDynamicColumns,
+            tableNode.getTableSamplingRate());
+          // Use withTable to forward every other UpsertStatement field
+          // unchanged; manual reconstruction here would silently drop fields
+          // that future contributors add (hints, ON DUP KEY, returningRow, ...).
+          upsert = upsert.withTable(replacement);
+          tableNode = upsert.getTable();
+        }
+      }
+    }
 
     resolver = FromCompiler.getResolverForMutation(upsert, connection);
     tableRefToBe = resolver.getTables().get(0);

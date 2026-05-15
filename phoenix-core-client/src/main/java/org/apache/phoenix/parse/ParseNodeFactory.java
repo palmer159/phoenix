@@ -20,6 +20,7 @@ package org.apache.phoenix.parse;
 import java.lang.reflect.Constructor;
 import java.math.BigDecimal;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -349,8 +350,8 @@ public class ParseNodeFactory {
     return new PrimaryKeyConstraint(name, columnDefs);
   }
 
-  public IndexKeyConstraint indexKey(List<Pair<ParseNode, SortOrder>> parseNodeAndSortOrder) {
-    return new IndexKeyConstraint(parseNodeAndSortOrder);
+  public IndexKeyConstraint indexKey(List<IndexKeyConstraint.Entry> entries) {
+    return new IndexKeyConstraint(entries);
   }
 
   public CreateTableStatement createTable(TableName tableName,

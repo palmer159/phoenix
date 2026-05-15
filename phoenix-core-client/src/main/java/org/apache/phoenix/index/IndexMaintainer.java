@@ -114,6 +114,7 @@ import org.apache.phoenix.schema.types.PDataType;
 import org.apache.phoenix.schema.types.PVarbinaryEncoded;
 import org.apache.phoenix.transaction.PhoenixTransactionProvider.Feature;
 import org.apache.phoenix.util.BitSet;
+import org.apache.phoenix.util.BsonIndexUtil;
 import org.apache.phoenix.util.ByteUtil;
 import org.apache.phoenix.util.CDCUtil;
 import org.apache.phoenix.util.EncodedColumnsUtil;
@@ -479,6 +480,10 @@ public class IndexMaintainer implements Writable, Iterable<ColumnReference> {
   private Set<ColumnReference> indexWhereColumns;
   private boolean isCDCIndex;
   private IndexConsistency indexConsistency;
+  // Set of data-table column references that correspond to virtual columns
+  // (dynamic-index-promoted). Empty for non-dynamic-column indexes. Used to
+  // sparse-skip index entries when the virtual column is absent from a row.
+  private Set<ColumnReference> virtualIndexedColumns = Collections.emptySet();
 
   protected IndexMaintainer(RowKeySchema dataRowKeySchema, boolean isDataTableSalted) {
     this.dataRowKeySchema = dataRowKeySchema;
@@ -659,6 +664,13 @@ public class IndexMaintainer implements Writable, Iterable<ColumnReference> {
             this.indexedExpressions.add(expression);
             indexedColumnsInfo
               .add(new Pair<>(column.getFamilyName().getString(), column.getName().getString()));
+            if (column.isVirtual()) {
+              if (this.virtualIndexedColumns.isEmpty()) {
+                this.virtualIndexedColumns = new HashSet<>();
+              }
+              this.virtualIndexedColumns.add(new ColumnReference(
+                column.getFamilyName().getBytes(), column.getColumnQualifierBytes()));
+            }
           } catch (SQLException e) {
             throw new RuntimeException(e); // Impossible
           }
@@ -859,7 +871,38 @@ public class IndexMaintainer implements Writable, Iterable<ColumnReference> {
             }
             ptr.set(encodedRegionName);
           } else {
-            expression.evaluate(new ValueGetterTuple(valueGetter, ts), ptr);
+            boolean evaluated =
+              expression.evaluate(new ValueGetterTuple(valueGetter, ts), ptr);
+            if (BsonIndexUtil.isBsonPathExpressionMissing(expression)) {
+              // Sparse BSON-path index: missing path -> no index entry for this row.
+              org.apache.phoenix.monitoring.BsonPathMetrics.incrementSparseSkips();
+              return null;
+            }
+            if (
+              !virtualIndexedColumns.isEmpty()
+                && expression instanceof KeyValueColumnExpression
+            ) {
+              // Sparse virtual-column index: skip the index entry only when the
+              // cell is genuinely absent. KeyValueColumnExpression.evaluate goes
+              // through Tuple.getValue, which synthesizes a length-0 KV when the
+              // cell is missing (so length==0 with evaluated==true is ambiguous
+              // with an explicit empty value). Probe the value-getter directly:
+              // getLatestValue returns null only when the cell is absent.
+              KeyValueColumnExpression kvce = (KeyValueColumnExpression) expression;
+              ColumnReference ref =
+                new ColumnReference(kvce.getColumnFamily(), kvce.getColumnQualifier());
+              if (virtualIndexedColumns.contains(ref)) {
+                ImmutableBytesWritable latest;
+                try {
+                  latest = valueGetter.getLatestValue(ref, ts);
+                } catch (IOException e) {
+                  throw new RuntimeException(e);
+                }
+                if (latest == null) {
+                  return null;
+                }
+              }
+            }
           }
         } else {
           Field field = dataRowKeySchema.getField(dataPkPosition[i]);
@@ -1086,6 +1129,10 @@ public class IndexMaintainer implements Writable, Iterable<ColumnReference> {
       return false;
     }
     byte[] builtIndexRowKey = getIndexRowKey(dataRow);
+    if (builtIndexRowKey == null) {
+      // Sparse BSON-path index: this data row has no index entry, so it cannot match.
+      return false;
+    }
     if (
       Bytes.compareTo(builtIndexRowKey, 0, builtIndexRowKey.length, indexRowKey, 0,
         indexRowKey.length) != 0
@@ -1328,6 +1375,10 @@ public class IndexMaintainer implements Writable, Iterable<ColumnReference> {
     boolean verified, byte[] encodedRegionName) throws IOException {
     byte[] indexRowKey = this.buildRowKey(valueGetter, dataRowKeyPtr, regionStartKey, regionEndKey,
       ts, encodedRegionName);
+    if (indexRowKey == null) {
+      // Sparse BSON-path index: no index entry for this data row.
+      return null;
+    }
     return buildUpdateMutation(kvBuilder, valueGetter, dataRowKeyPtr, ts, regionStartKey,
       regionEndKey, indexRowKey, this.getEmptyKeyValueFamily(), coveredColumnsMap,
       indexEmptyKeyValueRef, indexWALDisabled, dataImmutableStorageScheme, immutableStorageScheme,
@@ -1728,6 +1779,10 @@ public class IndexMaintainer implements Writable, Iterable<ColumnReference> {
     byte[] regionStartKey, byte[] regionEndKey, byte[] encodedRegionName) throws IOException {
     byte[] indexRowKey = this.buildRowKey(oldState, dataRowKeyPtr, regionStartKey, regionEndKey, ts,
       encodedRegionName);
+    if (indexRowKey == null) {
+      // Sparse BSON-path index: prior data row had no index entry, so nothing to delete.
+      return null;
+    }
     // Delete the entire row if any of the indexed columns changed
     DeleteType deleteType = null;
     if (
@@ -2080,6 +2135,16 @@ public class IndexMaintainer implements Writable, Iterable<ColumnReference> {
     }
     maintainer.nDataTableSaltBuckets =
       proto.hasDataTableSaltBuckets() ? proto.getDataTableSaltBuckets() : -1;
+    List<ServerCachingProtos.ColumnReference> virtualIndexedColumnsList =
+      proto.getVirtualIndexedColumnsList();
+    if (!virtualIndexedColumnsList.isEmpty()) {
+      maintainer.virtualIndexedColumns = new HashSet<>(virtualIndexedColumnsList.size());
+      for (ServerCachingProtos.ColumnReference colRefFromProto : virtualIndexedColumnsList) {
+        maintainer.virtualIndexedColumns
+          .add(new ColumnReference(colRefFromProto.getFamily().toByteArray(),
+            colRefFromProto.getQualifier().toByteArray()));
+      }
+    }
     maintainer.initCachedState();
     return maintainer;
   }
@@ -2238,6 +2303,13 @@ public class IndexMaintainer implements Writable, Iterable<ColumnReference> {
     }
     if (maintainer.isDataTableSalted) {
       builder.setDataTableSaltBuckets(maintainer.nDataTableSaltBuckets);
+    }
+    for (ColumnReference vcRef : maintainer.virtualIndexedColumns) {
+      ServerCachingProtos.ColumnReference.Builder cRefBuilder =
+        ServerCachingProtos.ColumnReference.newBuilder();
+      cRefBuilder.setFamily(ByteStringer.wrap(vcRef.getFamily()));
+      cRefBuilder.setQualifier(ByteStringer.wrap(vcRef.getQualifier()));
+      builder.addVirtualIndexedColumns(cRefBuilder.build());
     }
     return builder.build();
   }
